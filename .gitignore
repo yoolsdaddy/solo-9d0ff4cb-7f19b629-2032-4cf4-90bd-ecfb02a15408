@@ -1,0 +1,13 @@
+# Build artifacts (reproducibly produced by native/build.sh / Dockerfile)
+native/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local test / scratch
+/tmp/
+*.log
