@@ -31,13 +31,29 @@ from typing import Any, Dict, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from runner import SampleError, run_sample, SAMPLE_BIN, LIB_ROOT  # noqa: E402
+from runner import (  # noqa: E402
+    SampleError, run_sample, run_trial, SAMPLE_BIN, TRIAL_BIN, LIB_ROOT,
+)
 
 TOTAL_RECORDS = 4096
 SERVICE_NAME = "calibration-library-diagnostic-api"
-SERVICE_VERSION = "1.0.0"
+SERVICE_VERSION = "1.1.0"
 
 HOST = os.environ.get("HOST", "0.0.0.0")
+
+TRIAL_MODES = {
+    "as_is": "as_is", "as-is": "as_is", "asis": "as_is",
+    "shared": "as_is", "shared_context": "as_is",
+    "isolated": "isolated", "iso": "isolated", "separate": "isolated",
+    "separate_context": "isolated", "thread": "isolated",
+}
+TRIAL_CALLBACK_ROUNDING = {
+    "inherit": "half_up", "default": "half_up",
+    "half_up": "half_up", "half-up": "half_up",
+    "workstation": "half_up", "up": "half_up",
+    "half_even": "half_even", "half-even": "half_even",
+    "bankers": "half_even", "even": "half_even",
+}
 
 
 def _listen_ports() -> list[int]:
@@ -109,6 +125,29 @@ curl http://localhost:8080/api/run        # 完整 4096 条记录与全部事件
 <tr><td><code>events</code></td><td>完整时间线事件（含实际装卸事件及核验标志）</td></tr>
 <tr><td><code>anchors</code> / <code>scenario_checks</code></td><td>1/2/3 号记录的对照与一致性断言结果</td></tr>
 </table>
+
+<h2>回调试跑 API（旧库回调新版，检查读数是否被带偏）</h2>
+<p class="muted">工位契约：<code>101.5</code> 向上舍入（half-up）→ <b>102</b>。
+旧库在回调前会把自己的舍入改成向下（down）。每次试跑同样重新执行自有 ELF
+样例 <code>cal_trial</code>（全新进程），真实 <code>dlopen</code> 两版同名
+<code>libcal.so</code>，并报告每一段的实测读数、舍入模式与实际执行线程号。</p>
+<table>
+<tr><th>模式</th><th>回调舍入</th><th>回调读数</th><th>旧库收尾</th><th>下一片</th><th>说明</th></tr>
+<tr><td><code>as_is</code></td><td>继承（被旧库改成 down）</td><td><b>101</b></td><td>101</td><td><b>102</b></td><td>回调与旧库共享上下文，白板被带偏到 101</td></tr>
+<tr><td><code>isolated</code></td><td>half_up</td><td><b>102</b></td><td>101</td><td><b>102</b></td><td>回调在独立线程/独立上下文，读数正确</td></tr>
+<tr><td><code>isolated</code></td><td>half_even</td><td>报错</td><td>101</td><td><b>102</b></td><td>就近舍入（中点取偶）不被算法支持，原错误原样保留</td></tr>
+</table>
+<pre>curl "http://localhost:8080/api/trial?mode=as_is"
+curl "http://localhost:8080/api/trial?mode=isolated"
+curl "http://localhost:8080/api/trial?mode=isolated&amp;callback_rounding=half_even"
+curl -X POST http://localhost:8080/api/trial \
+     -H 'Content-Type: application/json' \
+     -d '{"mode":"isolated","callback_rounding":"half_even"}'</pre>
+<p class="muted">响应中的 <code>segments</code> 依次给出 callback / old_wrap_up /
+next_slice 三段的 <code>reading</code>、<code>rounding_mode</code>、
+<code>executed_library</code>、映射实际 Build ID 与 <code>thread_id</code>；
+<code>threads</code> 给出进程 PID、主线程号与回调线程号。
+<code>callback_error_preserved</code> 表示回调的原始错误经旧库收尾后未被改写。</p>
 </main></body></html>
 """
 
@@ -128,6 +167,114 @@ def _record_from_value(raw: Any) -> Optional[int]:
     if 1 <= n <= TOTAL_RECORDS:
         return n
     return None
+
+
+def _normalize_trial_args(mode_raw: Any,
+                          rounding_raw: Any) -> tuple[str, str]:
+    """Validate/normalize trial parameters; raises ValueError on bad input."""
+    mode_text = str(mode_raw if mode_raw is not None else "as_is").strip().lower()
+    mode = TRIAL_MODES.get(mode_text)
+    if mode is None:
+        raise ValueError(
+            "invalid 'mode': use as_is (also shared) or isolated (also separate)")
+
+    rounding_text = str(
+        rounding_raw if rounding_raw is not None else "inherit").strip().lower()
+    cb_rounding = TRIAL_CALLBACK_ROUNDING.get(rounding_text)
+    if cb_rounding is None:
+        raise ValueError(
+            "invalid callback rounding: use inherit/half_up or half_even")
+
+    # In as_is mode the callback shares the old library's DOWN context, so
+    # requesting half-even there is contradictory; require isolated.
+    if mode == "as_is" and cb_rounding == "half_even":
+        raise ValueError(
+            "half_even callback rounding requires mode=isolated "
+            "(as_is shares the old library's rounding context)")
+    return mode, cb_rounding
+
+
+def build_trial_report(trial: Dict[str, Any], mode: str,
+                       cb_rounding: str) -> Dict[str, Any]:
+    """Wrap the trial ELF report with the API's stable response fields."""
+    segments = trial.get("segments") or []
+    by_name = {s.get("segment"): s for s in segments}
+    callback = by_name.get("callback", {})
+    wrap_up = by_name.get("old_wrap_up", {})
+    next_slice = by_name.get("next_slice", {})
+    threads = trial.get("threads") or {}
+
+    return {
+        "ok": trial.get("ok") is True,
+        "service": SERVICE_NAME,
+        "service_version": SERVICE_VERSION,
+        "kind": "callback_rounding_trial",
+        "run_id": trial.get("run_id"),
+        "started_at": trial.get("started_at"),
+        "sample_pid": trial.get("pid"),
+        "sample_executable": trial.get("executable"),
+        "elapsed_ms": trial.get("_elapsed_ms"),
+        "schema": trial.get("schema"),
+        # ---- requested configuration ----
+        "mode": mode,
+        "isolated": mode == "isolated",
+        "callback_rounding": cb_rounding,
+        "callback_rounding_requested": trial.get("callback_rounding_requested"),
+        "workstation_rounding": trial.get("workstation_rounding", "half_up"),
+        "raw_value": trial.get("raw_value"),
+        "old_rounding_mode_during_delegate":
+            trial.get("old_rounding_mode_during_delegate", "down"),
+        "old_rounding_mode_restored": trial.get("old_rounding_mode_restored"),
+        # ---- measured readings, per segment ----
+        "segments": segments,
+        "readings": {
+            "callback": callback.get("reading"),
+            "old_wrap_up": wrap_up.get("reading"),
+            "next_slice": next_slice.get("reading"),
+        },
+        "rounding_modes": {
+            "callback": callback.get("rounding_mode"),
+            "old_wrap_up": wrap_up.get("rounding_mode"),
+            "next_slice": next_slice.get("rounding_mode"),
+        },
+        "build_ids": {
+            "callback": callback.get("build_id"),
+            "old_wrap_up": wrap_up.get("build_id"),
+            "next_slice": next_slice.get("build_id"),
+        },
+        "thread_ids": {
+            "process_pid": threads.get("process_pid"),
+            "main": threads.get("main_thread_id"),
+            "callback": threads.get("callback_thread_id"),
+        },
+        "threads": threads,
+        "callback_thread_id": threads.get("callback_thread_id"),
+        "main_thread_id": threads.get("main_thread_id"),
+        "callback_on_separate_thread":
+            threads.get("callback_on_separate_thread"),
+        # ---- primary scalar results ----
+        "whiteboard": trial.get("whiteboard"),
+        "whiteboard_reading": (trial.get("whiteboard") or {}).get("reading"),
+        "callback_reading": callback.get("reading"),
+        "callback_rounding_mode": callback.get("rounding_mode"),
+        "callback_error": trial.get("callback_error"),
+        "callback_error_code": trial.get("callback_error_code"),
+        "callback_error_preserved": trial.get("callback_error_preserved"),
+        "old_wrap_up_reading": wrap_up.get("reading"),
+        "next_slice_reading": next_slice.get("reading"),
+        "workstation_next_slice_reading":
+            trial.get("workstation_next_slice_reading"),
+        # ---- libraries / build-id evidence ----
+        "libraries": trial.get("libraries"),
+        "checks": trial.get("checks"),
+        "all_checks_passed": trial.get("all_checks_passed") is True,
+        "note": (
+            "Each request reruns the delivered cal_trial ELF in a fresh "
+            "process; it genuinely dlopen()s both libcal.so versions and "
+            "reports the measured reading, rounding mode, executed Build ID "
+            "and OS thread id of every segment."
+        ),
+    }
 
 
 def build_diagnosis(run: Dict[str, Any], record_no: int) -> Dict[str, Any]:
@@ -329,6 +476,32 @@ class DiagnosticHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, **run},
                         {"X-Run-Id": str(run.get("run_id"))})
 
+    def _run_trial(self, mode_raw: Any, rounding_raw: Any) -> None:
+        try:
+            mode, cb_rounding = _normalize_trial_args(mode_raw, rounding_raw)
+        except ValueError as exc:
+            self._error(400, str(exc),
+                        valid_modes=["as_is", "isolated"],
+                        valid_callback_rounding=["inherit", "half_up",
+                                                 "half_even"])
+            return
+        try:
+            trial = run_trial(mode, cb_rounding)
+        except SampleError as exc:
+            self._send_json(502, {
+                "ok": False,
+                "error": str(exc),
+                "trial_returncode": exc.returncode,
+                "trial_stderr_tail": (exc.stderr or "")[-2000:],
+                "trial_stdout_tail": (exc.stdout or "")[-2000:],
+            })
+            return
+        report = build_trial_report(trial, mode, cb_rounding)
+        # A trial whose scenario checks fail is a legitimate measurement and
+        # is still answered with 200; the body says ok=false.
+        self._send_json(200, report,
+                        {"X-Run-Id": str(report.get("run_id"))})
+
     # -- routing --------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -346,14 +519,53 @@ class DiagnosticHandler(BaseHTTPRequestHandler):
                 "service": SERVICE_NAME,
                 "version": SERVICE_VERSION,
                 "sample_bin": str(SAMPLE_BIN),
+                "trial_bin": str(TRIAL_BIN),
                 "lib_root": str(LIB_ROOT),
                 "total_records": TOTAL_RECORDS,
+                "trial_modes": ["as_is", "isolated"],
+                "trial_callback_rounding": ["inherit", "half_up",
+                                            "half_even"],
                 "listen_ports": _listen_ports(),
             })
             return
 
         if path in ("/api/run", "/run", "/api/full", "/full"):
             self._run_full()
+            return
+
+        # /api/trial, /trial, /api/callback-trial, /api/v1/trial, ...
+        trial_get_paths = (
+            "/api/trial", "/trial", "/api/callback-trial",
+            "/callback-trial", "/api/v1/trial", "/v1/trial",
+        )
+        trial_mode_prefixes = (
+            "/api/trial/", "/trial/", "/api/callback-trial/",
+            "/callback-trial/", "/api/v1/trial/", "/v1/trial/",
+        )
+        if path in trial_get_paths or path.startswith(trial_mode_prefixes):
+            mode_from_path = None
+            if path in trial_get_paths:
+                pass
+            else:
+                tail = path.rsplit("/", 1)[-1].lower()
+                mode_from_path = TRIAL_MODES.get(tail)
+                if mode_from_path is None:
+                    self._error(
+                        400,
+                        f"unknown trial mode path segment: {tail}",
+                        valid_modes=["as_is", "isolated"],
+                    )
+                    return
+            raw_mode = (query.get("mode") or query.get("isolation") or
+                        query.get("context") or query.get("run_mode"))
+            raw_round = (query.get("callback_rounding") or
+                         query.get("callbackRounding") or
+                         query.get("rounding") or query.get("round"))
+            self._run_trial(
+                mode_from_path if mode_from_path is not None
+                else (raw_mode[0] if raw_mode else None),
+                raw_round[0] if raw_round else None,
+            )
             return
 
         # /diagnose/<n>, /api/diagnose/<n>, /api/v1/diagnose/<n>, ...
@@ -391,11 +603,44 @@ class DiagnosticHandler(BaseHTTPRequestHandler):
                         "GET /api/diagnose/1",
                         "POST /api/diagnose {\"record\": 1}",
                         "GET /api/run",
+                        "GET /api/trial?mode=as_is",
+                        "GET /api/trial?mode=isolated",
+                        "GET /api/trial?mode=isolated&callback_rounding=half_even",
                     ])
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+
+        if path in ("/trial", "/api/trial", "/api/v1/trial", "/v1/trial",
+                    "/callback-trial", "/api/callback-trial"):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            content_type = (self.headers.get("Content-Type") or "").lower()
+            payload: Dict[str, Any] = {}
+            if ("application/json" in content_type or
+                    raw_body.strip().startswith(b"{")):
+                try:
+                    parsed_body = json.loads(raw_body.decode("utf-8") or "{}")
+                    if isinstance(parsed_body, dict):
+                        payload = parsed_body
+                    else:
+                        self._error(400, "JSON body must be an object")
+                        return
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    self._error(400, f"invalid JSON body: {exc}")
+                    return
+            else:
+                form = urllib.parse.parse_qs(raw_body.decode("utf-8", "replace"))
+                payload = {k: v[0] for k, v in form.items()}
+
+            raw_mode = (payload.get("mode", payload.get("isolation",
+                          payload.get("context", payload.get("run_mode")))))
+            raw_round = (payload.get("callback_rounding",
+                          payload.get("callbackRounding",
+                          payload.get("rounding", payload.get("round")))))
+            self._run_trial(raw_mode, raw_round)
+            return
 
         if path not in ("/diagnose", "/api/diagnose", "/api/v1/diagnose",
                         "/v1/diagnose", "/diagnosis", "/api/diagnosis",

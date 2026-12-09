@@ -4,6 +4,7 @@
 # algorithm library versions into native/dist:
 #
 #   native/dist/bin/cal_sample            the diagnostic ELF driver
+#   native/dist/bin/cal_trial             the callback-rounding trial ELF
 #   native/dist/libs/old/libcal.so        old algorithm (calibration 101, Build ID A)
 #   native/dist/libs/new/libcal.so        new algorithm (calibration 102, Build ID B)
 #
@@ -28,19 +29,24 @@ mkdir -p "${OUT}/bin" "${OUT}/libs/old" "${OUT}/libs/new"
 ${CC_BIN} -O2 -fPIC -shared -Wall -Wextra \
     -DCAL_VARIANT=1 -DCAL_VALUE=101 \
     ${BUILD_ID_FLAGS} -Wl,-soname,libcal.so \
-    "${ROOT}/native/cal.c" -o "${OUT}/libs/old/libcal.so"
+    "${ROOT}/native/cal.c" -o "${OUT}/libs/old/libcal.so" -lm
 
 # New version: calibration result 102 (different contents -> different
 # NT_GNU_BUILD_ID, same file name and SONAME).
 ${CC_BIN} -O2 -fPIC -shared -Wall -Wextra \
     -DCAL_VARIANT=2 -DCAL_VALUE=102 \
     ${BUILD_ID_FLAGS} -Wl,-soname,libcal.so \
-    "${ROOT}/native/cal.c" -o "${OUT}/libs/new/libcal.so"
+    "${ROOT}/native/cal.c" -o "${OUT}/libs/new/libcal.so" -lm
 
 # --- the diagnostic sample executable ------------------------------------
 ${CC_BIN} -O2 -Wall -Wextra \
     ${BUILD_ID_FLAGS} \
     "${ROOT}/native/sample.c" -o "${OUT}/bin/cal_sample" -ldl
+
+# --- the callback-rounding trial executable ------------------------------
+${CC_BIN} -O2 -Wall -Wextra -pthread \
+    ${BUILD_ID_FLAGS} \
+    "${ROOT}/native/trial.c" -o "${OUT}/bin/cal_trial" -ldl -lm
 
 echo "[build] artifact layout:"
 find "${OUT}" -type f -printf '  %P  (%s bytes)\n' | sort
@@ -53,5 +59,7 @@ for v in old new; do
 done
 sample_bid="$(readelf -n "${OUT}/bin/cal_sample" | awk '/Build ID:/ {print $3; exit}')"
 echo "  sample: cal_sample BuildID=${sample_bid}"
+trial_bid="$(readelf -n "${OUT}/bin/cal_trial" | awk '/Build ID:/ {print $3; exit}')"
+echo "  trial:  cal_trial BuildID=${trial_bid}"
 
 echo "[build] OK -> ${OUT}"

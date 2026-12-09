@@ -87,7 +87,8 @@ def wait_health(timeout: float = 30.0) -> None:
 
 def main() -> int:
     # 1) build ----------------------------------------------------------------
-    if not (DIST / "bin" / "cal_sample").is_file():
+    if not (DIST / "bin" / "cal_sample").is_file() or \
+            not (DIST / "bin" / "cal_trial").is_file():
         print("[verify] building native sample ...")
         subprocess.run(["bash", str(ROOT / "native" / "build.sh")],
                        check=True, cwd=str(ROOT))
@@ -113,6 +114,72 @@ def main() -> int:
     load_types = [e["type"] for e in sample["events"]]
     check(load_types.count("load") == 3 and load_types.count("unload") == 3,
           "sample emits 3 real loads and 3 real unloads")
+
+    # 2b) direct callback-trial runs -------------------------------------
+    print("[verify] running callback-rounding trial directly ...")
+    trial_env = {**os.environ, "CAL_LIB_ROOT": str(DIST / "libs")}
+
+    def run_trial(args):
+        proc = subprocess.run([str(DIST / "bin" / "cal_trial")] + args,
+                              capture_output=True, text=True, timeout=60,
+                              env=trial_env)
+        return proc.returncode, json.loads(proc.stdout)
+
+    rc, t_as_is = run_trial(["--mode", "as_is"])
+    check(rc == 0 and t_as_is.get("ok") is True and
+          t_as_is.get("all_checks_passed") is True,
+          "trial as_is exits 0 and passes all in-process checks")
+    seg_as = {s["segment"]: s for s in t_as_is["segments"]}
+    check(seg_as["callback"]["reading"] == 101 and
+          seg_as["callback"]["rounding_mode"] == "down",
+          "trial as_is callback reads 101 under down rounding")
+    check(seg_as["old_wrap_up"]["reading"] == 101,
+          "trial as_is old wrap-up reads 101")
+    check(seg_as["next_slice"]["reading"] == 102 and
+          seg_as["next_slice"]["rounding_mode"] == "half_up",
+          "trial as_is next slice reads 102 under workstation half-up")
+    check(t_as_is["threads"]["callback_on_main_thread"] is True,
+          "trial as_is callback executes on the main thread")
+    check(seg_as["callback"]["executed_library"] == "new" and
+          seg_as["callback"]["build_id"] == new_bid,
+          "trial as_is callback really executed the new library mapping")
+    check(seg_as["old_wrap_up"]["build_id"] == old_bid and
+          seg_as["next_slice"]["build_id"] == old_bid,
+          "trial as_is old segments really executed the old library mapping")
+
+    rc, t_iso = run_trial(["--mode", "isolated"])
+    check(rc == 0 and t_iso.get("all_checks_passed") is True,
+          "trial isolated exits 0 and passes all in-process checks")
+    seg_iso = {s["segment"]: s for s in t_iso["segments"]}
+    check(seg_iso["callback"]["reading"] == 102 and
+          seg_iso["callback"]["rounding_mode"] == "half_up",
+          "trial isolated callback reads 102 under its own half-up")
+    check(seg_iso["old_wrap_up"]["reading"] == 101,
+          "trial isolated old wrap-up reads 101")
+    check(seg_iso["next_slice"]["reading"] == 102,
+          "trial isolated next slice reads 102")
+    check(t_iso["threads"]["callback_on_separate_thread"] is True and
+          seg_iso["callback"]["thread_id"] != t_iso["threads"]["main_thread_id"],
+          "trial isolated callback executes on a separate thread")
+
+    rc, t_ev = run_trial(["--mode", "isolated",
+                          "--callback-rounding", "half_even"])
+    check(rc == 0 and t_ev.get("all_checks_passed") is True,
+          "trial isolated half_even exits 0 and passes all checks")
+    seg_ev = {s["segment"]: s for s in t_ev["segments"]}
+    check(seg_ev["callback"]["reading"] is None and
+          seg_ev["callback"]["error"] is not None and
+          seg_ev["callback"]["rounding_mode"] == "half_even",
+          "trial half_even callback reports an error and no reading")
+    check(t_ev.get("callback_error_preserved") is True and
+          t_ev.get("callback_error") == seg_ev["callback"]["error"],
+          "trial half_even preserves the original callback error verbatim")
+    check(seg_ev["old_wrap_up"]["reading"] == 101,
+          "trial half_even old wrap-up still reads 101")
+    check(seg_ev["next_slice"]["reading"] == 102,
+          "trial half_even next slice still reads 102")
+    check(seg_ev["callback"]["thread_id"] != t_ev["threads"]["main_thread_id"],
+          "trial half_even callback executes on a separate thread")
 
     # 3) start API ------------------------------------------------------------
     print(f"[verify] starting API on port {PORT} ...")
@@ -222,6 +289,82 @@ def main() -> int:
         status, full, _ = http_get("/api/run")
         check(status == 200 and len(full.get("records", [])) == 4096 and
               full.get("completed") == 4096, "GET /api/run returns all records")
+
+        # 8b) callback-trial API -----------------------------------------
+        status, t, headers = http_get("/api/trial?mode=as_is")
+        check(status == 200 and t.get("ok") is True and
+              t.get("all_checks_passed") is True,
+              "GET /api/trial?mode=as_is -> 200")
+        check(t.get("mode") == "as_is" and t.get("isolated") is False,
+              "trial response reports as_is mode")
+        check(t.get("readings") == {"callback": 101, "old_wrap_up": 101,
+                                    "next_slice": 102},
+              "as_is readings are 101/101/102",
+              json.dumps(t.get("readings")))
+        check(t.get("rounding_modes") == {"callback": "down",
+                                          "old_wrap_up": "down",
+                                          "next_slice": "half_up"},
+              "as_is rounding modes are down/down/half_up")
+        check(t["threads"]["callback_on_main_thread"] is True and
+              t["thread_ids"]["callback"] == t["thread_ids"]["main"],
+              "as_is reports callback thread id == main thread id")
+        check(t.get("build_ids", {}).get("callback") == new_bid and
+              t.get("build_ids", {}).get("old_wrap_up") == old_bid,
+              "as_is segments report executed mapping Build IDs")
+        check(headers.get("X-Run-Id") == t.get("run_id"),
+              "trial X-Run-Id header")
+
+        status, t, _ = http_get("/api/trial/isolated")
+        check(status == 200 and t.get("all_checks_passed") is True,
+              "GET /api/trial/isolated -> 200")
+        check(t.get("readings") == {"callback": 102, "old_wrap_up": 101,
+                                    "next_slice": 102},
+              "isolated readings are 102/101/102",
+              json.dumps(t.get("readings")))
+        check(t.get("rounding_modes") == {"callback": "half_up",
+                                          "old_wrap_up": "down",
+                                          "next_slice": "half_up"},
+              "isolated rounding modes are half_up/down/half_up")
+        check(t["threads"]["callback_on_separate_thread"] is True and
+              t["thread_ids"]["callback"] != t["thread_ids"]["main"],
+              "isolated reports a distinct callback thread id")
+
+        status, t, _ = http_get(
+            "/api/trial?mode=isolated&callback_rounding=half_even")
+        check(status == 200 and t.get("all_checks_passed") is True,
+              "GET /api/trial?mode=isolated&callback_rounding=half_even -> 200")
+        check(t.get("callback_reading") is None and
+              t.get("callback_error") and
+              t.get("callback_rounding") == "half_even",
+              "half_even trial reports the callback error, no reading")
+        check(t.get("callback_error_preserved") is True,
+              "half_even trial preserves the original callback error")
+        check(t.get("readings") == {"callback": None, "old_wrap_up": 101,
+                                    "next_slice": 102},
+              "half_even readings are error/101/102",
+              json.dumps(t.get("readings")))
+
+        status, t = http_post("/api/trial",
+                              {"mode": "isolated",
+                               "callback_rounding": "half_even"})
+        check(status == 200 and t.get("callback_error_preserved") is True,
+              "POST /api/trial isolated half_even")
+
+        status, t, _ = http_get("/api/trial?mode=bogus")
+        check(status == 400 and t.get("ok") is False,
+              "invalid trial mode -> 400")
+        status, t, _ = http_get(
+            "/api/trial?mode=as_is&callback_rounding=half_even")
+        check(status == 400, "as_is + half_even -> 400")
+        status, t, _ = http_get("/api/trial?mode=isolated&rounding=bogus")
+        check(status == 400, "invalid callback rounding -> 400")
+
+        # consecutive trial calls rerun the trial ELF (fresh run id / pid)
+        status, t1, _ = http_get("/api/trial?mode=isolated")
+        status, t2, _ = http_get("/api/trial?mode=isolated")
+        check(t1["run_id"] != t2["run_id"] and
+              t1["sample_pid"] != t2["sample_pid"],
+              "consecutive trial calls rerun the ELF in a fresh process")
 
         # 9) index page ----------------------------------------------------
         try:

@@ -9,16 +9,19 @@
 - 调用方选择记录号，API 返回该记录的**标定值**、**实际执行库的 ELF Build ID**
   （由执行函数地址经 `dl_iterate_phdr` 从映射的 `PT_NOTE/NT_GNU_BUILD_ID`
   读取，而不是读文件名或编译期字符串）、**装载实例号**，以及**全批完成数**
-  和经 `/proc/self/maps` 核验的**实际装卸事件**。
+  和经 `/proc/self/maps` 核验的**实际装卸事件**；
+- 另提供**回调试跑 API**：用随服务交付的 `cal_trial` ELF 真实 `dlopen`
+  两版标定库，复现“旧库回调新版”场景，返回各段实测读数、舍入模式与
+  实际执行线程号（见下文“回调试跑 API”）。
 
 ## 事故复现时间线（每次重跑均一致）
 
 两版库文件名与 SONAME 完全相同，均为 `libcal.so`，但 Build ID 不同：
 
-| 版本 | 编译定义 | 标定值 | Build ID（本机 gcc-12/binutils 2.40 构建，跨路径可复现；镜像内以实际产物为准） |
+| 版本 | 编译定义 | 标定值 | Build ID（由 `native/build.sh` 实际产出；因增加了舍入 API，与旧基线不同，以运行结果为准） |
 |---|---|---|---|
-| 旧库 old | `-DCAL_VARIANT=1 -DCAL_VALUE=101` | 101 | `559567660b3e0d9c1fbf3b113a5f74c8f57738f1` |
-| 新库 new | `-DCAL_VARIANT=2 -DCAL_VALUE=102` | 102 | `a4634be47741cd3f793cec1f73b7c448b7c58a27` |
+| 旧库 old | `-DCAL_VARIANT=1 -DCAL_VALUE=101` | 101 | 运行 `readelf -n native/dist/libs/old/libcal.so` 查看 |
+| 新库 new | `-DCAL_VARIANT=2 -DCAL_VALUE=102` | 102 | 运行 `readelf -n native/dist/libs/new/libcal.so` 查看 |
 
 样例在每个独立临时工作目录中重建活动路径 `libcal.so`，事件顺序为：
 
@@ -65,16 +68,17 @@
 ├── run.sh                     # 无 Docker 时本地构建并启动 API
 ├── .dockerignore / .gitignore
 ├── native/
-│   ├── cal.c                  # 算法库源码（同一份，两种编译定义）
+│   ├── cal.c                  # 算法库源码（同一份，两种编译定义；含舍入/回调包装 API）
 │   ├── sample.c               # 自有 ELF 诊断样例（4096 记录 + 时间线 + JSON 输出）
+│   ├── trial.c                # 回调试跑 ELF（真实 dlopen 两版库，分 as_is / isolated）
 │   ├── build.sh               # 构建 native/dist/{bin,libs/old,libs/new}
 │   └── dist/                  # 构建产物（build.sh / Docker 内生成）
 ├── service/
-│   ├── app.py                 # 纯标准库 HTTP API（多端口、路由别名）
-│   ├── runner.py              # 定位并每次重新执行 ELF 样例、解析 JSON
+│   ├── app.py                 # 纯标准库 HTTP API（多端口、路由别名、试跑端点）
+│   ├── runner.py              # 定位并每次重新执行 ELF 样例 / 试跑样例、解析 JSON
 │   └── requirements.txt      # 无第三方依赖
 ├── tests/
-│   └── verify_e2e.py          # 53 项端到端自检（样例断言 + HTTP 全路由）
+│   └── verify_e2e.py          # 96 项端到端自检（样例 + 试跑 + HTTP 全路由）
 └── README.md
 ```
 
@@ -95,6 +99,7 @@ docker compose logs -f cal-diagnostic-api
 
 ```
 /opt/cal-diagnostic/bin/cal_sample
+/opt/cal-diagnostic/bin/cal_trial
 /opt/cal-diagnostic/libs/old/libcal.so   # 旧版，标定 101
 /opt/cal-diagnostic/libs/new/libcal.so    # 新版，标定 102
 ```
@@ -123,6 +128,8 @@ LISTEN_PORTS=8080,8000 ./run.sh  # 同时监听多个端口
 ```bash
 bash native/build.sh
 ./native/dist/bin/cal_sample > report.json     # 退出码 0 表示全部断言/核验通过
+./native/dist/bin/cal_trial --mode as_is > trial.json
+./native/dist/bin/cal_trial --mode isolated --callback-rounding half_even
 python3 -m json.tool report.json | less
 ```
 
@@ -191,6 +198,72 @@ ELF 样例执行失败或输出非法 JSON 返回 `502` 并附样例 stderr 尾�
 重跑样例并返回**完整原始报告**（含全部 4096 条记录
 `records[{n,value,build_id,instance}]` 与全部事件），用于离线核对。
 
+### `GET /api/trial?mode=as_is` 与 `GET /api/trial?mode=isolated`（回调试跑）
+
+也接受以下等价形式：
+
+- `GET /api/trial/<as_is|isolated>`、`GET /trial?mode=...`、
+  `GET /api/callback-trial?mode=...`、`GET /api/v1/trial?mode=...`
+- `POST /api/trial`，JSON 体 `{"mode": "isolated",
+  "callback_rounding": "half_even"}`
+  （模式别名 `isolation` / `context` / `run_mode`；舍入别名
+  `callbackRounding` / `rounding` / `round`）
+
+每次请求都会在**全新进程**中重新执行试跑 ELF `cal_trial`：它真实
+`dlopen` 两版同名 `libcal.so`，旧库先把自己的舍入改成**向下**，再回调
+新版。工位契约是 `101.5` **向上舍入 → 102**。
+
+| 模式 | 回调舍入 | 回调读数 | 旧库收尾 | 下一片 | 实测结论 |
+|---|---|---|---|---|---|
+| `as_is`（共享上下文） | 被旧库改成 `down` | **101** | 101 | **102** | 回调被旧库上下文带偏，白板读到 101 |
+| `isolated`（独立线程/上下文） | `half_up` | **102** | 101 | **102** | 回调读数正确，旧库收尾与下一片不受影响 |
+| `isolated` | `half_even` | 报错（无读数） | 101 | **102** | 就近舍入（中点取偶）不受支持，原错误原样保留 |
+
+响应关键字段：
+
+```json
+{
+  "ok": true,
+  "kind": "callback_rounding_trial",
+  "run_id": "caltrial-...",
+  "mode": "isolated",
+  "isolated": true,
+  "callback_rounding": "half_up",
+  "readings": {"callback": 102, "old_wrap_up": 101, "next_slice": 102},
+  "rounding_modes": {"callback": "half_up", "old_wrap_up": "down",
+                     "next_slice": "half_up"},
+  "thread_ids": {"process_pid": ..., "main": ..., "callback": ...},
+  "threads": {"callback_on_main_thread": false,
+              "callback_on_separate_thread": true, ...},
+  "segments": [
+    {"segment": "callback", "executed_library": "new", "variant": 2,
+     "build_id": "...", "rounding_mode": "half_up", "raw": 101.5,
+     "reading": 102, "error": null, "thread_id": 123, "thread_role": "isolated_callback"},
+    {"segment": "old_wrap_up", "executed_library": "old", ... "reading": 101},
+    {"segment": "next_slice", "executed_library": "old", ... "reading": 102}
+  ],
+  "callback_error": null,
+  "callback_error_preserved": null,
+  "all_checks_passed": true
+}
+```
+
+- 每个 `segment` 都带**实测读数** `reading`（出错时为 `null`）、
+  **实际生效的舍入模式** `rounding_mode`、实际执行库及该映射的
+  `build_id`（由函数地址经 `dl_iterate_phdr` 读取）、以及**实际执行
+  线程号** `thread_id`（Linux `gettid`）。`as_is` 时回调与主线程相同；
+  `isolated` 时回调运行在独立工作线程，`thread_id` 与主线程不同。
+- `callback_error_preserved`：仅当回调报错时有意义。`half_even` 请求的
+  原始错误码与错误文本经旧库收尾后**未被改写**，原样出现在
+  `callback_error` 中，故为 `true`。
+- `old_wrap_up` 段是旧库在回调结束后、仍按 `down` 完成的自身计算；
+  随后旧库恢复工位设置，`next_slice` 段按 `half_up` 得到 102。三者
+  在隔离试跑（含回调报错）时仍分别为 101 和 102。
+- 参数非法（未知 `mode`、未知舍入、或在 `as_is` 下请求 `half_even`）
+  返回 `400`；试跑 ELF 不存在或无法执行返回 `502`。试跑自身场景断言
+  失败时仍返回 `200`，但体中 `ok` / `all_checks_passed` 为 `false`，
+  以便调用方看到实测数据。
+
 ### `GET /`
 
 中文使用说明页（含三记录判定表与 curl 示例）。
@@ -202,9 +275,10 @@ python3 -I tests/verify_e2e.py            # 默认在 127.0.0.1:18080 起服务
 python3 -I tests/verify_e2e.py 19090      # 指定端口
 ```
 
-该脚本共 53 项检查：直接运行样例核对 1/2/3/4096 号记录与装卸事件；
-启动 API 后经 HTTP 验证三个锚点、全部路由别名、POST、边界与错误码、
-`/api/run`、说明页，以及“连续两次调用产生不同 run_id / 进程 PID”。
+该脚本共 96 项检查：直接运行样例核对 1/2/3/4096 号记录与装卸事件；
+直接运行试跑 ELF 核对 as_is / isolated / half_even 三组的读数、舍入模式
+与线程号；启动 API 后经 HTTP 验证诊断与试跑端点、路由别名、POST、边界与
+错误码、`/api/run`、说明页，以及“连续两次调用产生不同 run_id / 进程 PID”。
 
 手工核对 Build ID：
 
@@ -229,5 +303,13 @@ readelf -d native/dist/libs/new/libcal.so | grep SONAME
   “同一 Build ID、同一 inode、不同装载实例号”。
 - API 为多线程标准库服务，每个请求一个样例子进程；单次样例约 70 ms、
   JSON 约 370 KB，无缓存、无第三方依赖。
+- 试跑 ELF `cal_trial` 与 `cal_sample` 共用同一套 ELF Build ID 读取逻辑；
+  它用 `RTLD_LOCAL` 同时 `dlopen` 两版同名库（实测两版可共存、各返回
+  1/2 版本号），再通过导出的 `cal_round` / `cal_delegate` 完成
+  “旧库改向下 → 回调新版 → 旧库收尾 → 恢复工位设置”的真实调用链。
+  `isolated` 的独立性由“独立 `cal_round_ctx` + 独立工作线程”共同保证，
+  因此回调的 `thread_id` 与主线程不同，而读数按回调自己的 `half_up`
+  得到 102；`half_even` 的错误由新版库真实产生（返回码 -2），旧库仅在
+  收尾后恢复舍入，不改写回调的错误码与文本。
 - 运行环境：Linux x86_64（样例按 ELF64 解析 note）；容器基础镜像
   `gcc:12-bookworm` 构建、`python:3.11-slim-bookworm` 运行。

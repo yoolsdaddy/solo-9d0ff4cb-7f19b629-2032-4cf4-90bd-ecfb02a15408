@@ -24,6 +24,7 @@ COPY service/ /app/service/
 
 # Delivered ELF sample layout:
 #   /opt/cal-diagnostic/bin/cal_sample
+#   /opt/cal-diagnostic/bin/cal_trial
 #   /opt/cal-diagnostic/libs/old/libcal.so   (Build ID A, calibration 101)
 #   /opt/cal-diagnostic/libs/new/libcal.so    (Build ID B, calibration 102)
 COPY --from=builder /src/native/dist /opt/cal-diagnostic

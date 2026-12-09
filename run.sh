@@ -11,6 +11,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ ! -x "${ROOT}/native/dist/bin/cal_sample" ] || \
+   [ ! -x "${ROOT}/native/dist/bin/cal_trial" ] || \
    [ ! -f "${ROOT}/native/dist/libs/old/libcal.so" ] || \
    [ ! -f "${ROOT}/native/dist/libs/new/libcal.so" ]; then
     bash "${ROOT}/native/build.sh"
